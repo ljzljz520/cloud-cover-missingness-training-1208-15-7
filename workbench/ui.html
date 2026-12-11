@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>发电预测工作桌</title>
+<style>
+  :root { --ok:#1a7f37; --bad:#b42318; --warn:#9a6700; --muted:#6e7781; }
+  * { box-sizing: border-box; }
+  body { font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+         margin: 0; background: #f6f8fa; color: #1f2328; }
+  header { display: flex; align-items: center; gap: 16px; padding: 14px 24px;
+           background: #0d2137; color: #fff; }
+  header h1 { font-size: 18px; margin: 0; font-weight: 600; }
+  .switch { display: flex; align-items: center; gap: 8px; margin-left: auto;
+            font-size: 13px; }
+  .switch input { width: 18px; height: 18px; accent-color: #2da44e; }
+  main { padding: 20px 24px; display: grid; gap: 16px;
+         grid-template-columns: 2fr 1fr; }
+  .card { background: #fff; border: 1px solid #d0d7de; border-radius: 8px;
+          padding: 16px; }
+  .card h2 { font-size: 14px; margin: 0 0 12px; color: #57606a;
+             font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #eaeef2; }
+  th { color: #57606a; font-weight: 600; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 10px;
+           font-size: 12px; }
+  .b-ok { background: #dafbe1; color: var(--ok); }
+  .b-missing { background: #fff8c5; color: var(--warn); }
+  .b-stale { background: #eaeef2; color: var(--muted); }
+  .b-pending { background: #ddf4ff; color: #0969da; }
+  .b-disabled { background: #f6f8fa; color: var(--muted); }
+  .b-withdrawn { background: #ffebe9; color: var(--bad); }
+  .score { font-variant-numeric: tabular-nums; font-size: 22px; font-weight: 600; }
+  .score small { font-size: 12px; color: var(--muted); font-weight: 400; }
+  .row { display: flex; gap: 24px; flex-wrap: wrap; }
+  .row > div { min-width: 140px; }
+  .label { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  button { padding: 6px 14px; border: 1px solid #d0d7de; border-radius: 6px;
+           background: #f6f8fa; cursor: pointer; font-size: 13px; }
+  button:hover { background: #eaeef2; }
+  #replay-log { font-family: ui-monospace, monospace; font-size: 12px;
+                white-space: pre-wrap; max-height: 320px; overflow: auto;
+                background: #0d2137; color: #d6e2ee; padding: 12px;
+                border-radius: 6px; }
+  .flash { animation: flash 0.8s; }
+  @keyframes flash { from { background: #fff8c5; } to { background: transparent; } }
+  .retraining { color: #9a6700; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>发电预测工作桌</h1>
+  <span id="retrain-flag" class="retraining" hidden>重训中…</span>
+  <label class="switch">
+    <input type="checkbox" id="cloud-toggle" checked>
+    云量特征通道
+  </label>
+</header>
+<main>
+  <section class="card">
+    <h2>电站输入字段有效性(第 <span id="cur-step">-</span> 步 / 第 <span id="cur-round">-</span> 轮)</h2>
+    <table>
+      <thead>
+        <tr><th>电站</th><th>辐照</th><th>温度</th><th>湿度</th><th>风速</th><th>云量</th>
+            <th>模型</th><th>当前预测 (kW)</th><th>留出 RMSE</th></tr>
+      </thead>
+      <tbody id="station-rows"></tbody>
+    </table>
+  </section>
+  <section class="card">
+    <h2>重训得分(实时)</h2>
+    <div class="row">
+      <div><div class="label">训练 RMSE</div>
+        <div class="score" id="train-rmse">-</div></div>
+      <div><div class="label">训练 R²</div>
+        <div class="score" id="train-r2">-</div></div>
+    </div>
+  </section>
+  <section class="card" style="grid-column: 1 / -1;">
+    <h2>阴天场景回放</h2>
+    <div class="row" style="margin-bottom:10px">
+      <button data-sc="true_zero_cloud">真实零云量</button>
+      <button data-sc="missing_cloud">云量字段缺报</button>
+      <button data-sc="station_withdrawal">整站撤回</button>
+      <button data-sc="recovery_sequence">停报→缓存→恢复(两次发布)</button>
+    </div>
+    <div id="replay-log">尚未回放。</div>
+  </section>
+</main>
+<script>
+const fmt = (v, d=4) => v === null || v === undefined ? "—" : Number(v).toFixed(d);
+const badge = f => `<span class="badge b-${f.status}" title="${f.reason}">${f.valid ? "有效" : f.reason || f.status}</span>`;
+
+async function refresh() {
+  const s = await (await fetch("/api/state")).json();
+  document.getElementById("cloud-toggle").checked = s.cloud_enabled;
+  document.getElementById("retrain-flag").hidden = !s.retraining;
+  document.getElementById("cur-step").textContent = s.step;
+  document.getElementById("cur-round").textContent = s.round;
+  const rmseEl = document.getElementById("train-rmse");
+  const r2El = document.getElementById("train-r2");
+  const oldRmse = rmseEl.textContent;
+  rmseEl.textContent = fmt(s.train.rmse);
+  r2El.textContent = fmt(s.train.r2);
+  if (oldRmse !== rmseEl.textContent) {
+    rmseEl.classList.remove("flash"); void rmseEl.offsetWidth;
+    rmseEl.classList.add("flash");
+  }
+  const tbody = document.getElementById("station-rows");
+  tbody.innerHTML = s.stations.map(st => `<tr>
+    <td>${st.id}${st.active ? "" : ' <span class="badge b-withdrawn">已撤回</span>'}</td>
+    <td>${badge(st.fields.ghi)}</td><td>${badge(st.fields.temp)}</td>
+    <td>${badge(st.fields.humidity)}</td><td>${badge(st.fields.wind)}</td>
+    <td>${badge(st.fields.cloud)}</td>
+    <td>${st.model === "full" ? "全特征" : "无云量"}</td>
+    <td>${fmt(st.prediction, 2)}</td>
+    <td>${fmt(st.holdout_rmse)}</td>
+  </tr>`).join("");
+}
+
+document.getElementById("cloud-toggle").addEventListener("change", async e => {
+  await fetch("/api/channel", {method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({cloud: e.target.checked})});
+  refresh();
+});
+
+document.querySelectorAll("button[data-sc]").forEach(btn =>
+  btn.addEventListener("click", async () => {
+    const log = document.getElementById("replay-log");
+    log.textContent = "回放中…";
+    const r = await (await fetch("/api/replay", {method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({scenario: btn.dataset.sc})})).json();
+    log.textContent = JSON.stringify(r, null, 2);
+  }));
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
