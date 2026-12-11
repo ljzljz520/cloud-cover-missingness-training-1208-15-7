@@ -5,7 +5,8 @@ import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import model, replay, samples
+from . import coldstore, history, model, replay, samples
+from .inference import ModelBundle
 from .train import Trainer
 
 UI_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui.html")
@@ -22,6 +23,108 @@ class Workbench:
         self.retraining = False
         self.lock = threading.Lock()
         self.trainer.run(RETRAIN_ROUNDS, cloud_enabled=True)
+        self._schedule_key = None
+        self._schedule_cache = None
+
+    def _bundle(self):
+        return ModelBundle.from_trainer(self.trainer)
+
+    def schedule_context(self, step_override=None):
+        """当前步生效电站、云量有效性、缺报待核标记与同一版本模型。"""
+        with self.lock:
+            trainer = self.trainer
+            enabled = self.cloud_enabled
+            step = self.step if step_override is None else step_override
+        bundle = self._bundle()
+        stations = coldstore.station_contexts(trainer, enabled, step)
+        return {
+            "bundle": bundle,
+            "stations": stations,
+            "station_ids": [s["id"] for s in stations],
+            "step": step,
+            "cloud_enabled": enabled,
+        }
+
+    def _ensure_batch(self, context):
+        """同一模型版本 + 同一组电站时复用批量预测,拖动时段只需重新仿真。"""
+        key = (context["bundle"].version,
+               tuple((s["id"], s["cloud_valid"]) for s in context["stations"]))
+        if key != self._schedule_key:
+            predictions, _ = coldstore.predict_batch(
+                context["bundle"], context["stations"], n_shards=4)
+            self._schedule_key = key
+            self._schedule_cache = predictions
+        return self._schedule_cache
+
+    def schedule_plan(self, payload):
+        step_override = payload.get("step")
+        if step_override is not None:
+            step_override = int(step_override)
+        context = self.schedule_context(step_override)
+        duration = int(payload.get("duration", coldstore.DEFAULT_DURATION))
+        duration = max(1, min(24, duration))
+        load = float(payload.get("load_kwh", coldstore.DEFAULT_LOAD_KWH))
+        with self.lock:
+            predictions = self._ensure_batch(context)
+        rec = coldstore.recommend(predictions, context["station_ids"],
+                                  duration, load)
+        pending_hours = coldstore.pending_hours(context["stations"])
+        return {
+            "model_version": context["bundle"].version,
+            "step": context["step"],
+            "cloud_enabled": context["cloud_enabled"],
+            "stations": context["stations"],
+            "pending_hours": pending_hours,
+            "pending_detail": coldstore.pending_detail(context["stations"]),
+            "duration": duration,
+            "load_kwh": load,
+            "recommended": rec["recommended"],
+            "verification_matches": rec["verification_matches"],
+            "any_feasible": rec["any_feasible"],
+            "trials": [{"start": t["start"],
+                        "expected_purchase_kwh": t["expected_purchase_kwh"],
+                        "worst_max_temp_c": t["worst_max_temp_c"],
+                        "feasible": t["feasible"]} for t in rec["trials"]],
+        }
+
+    def schedule_trial(self, payload):
+        """拖动某一时段试算:复用批量预测,只跑热学仿真。"""
+        step_override = payload.get("step")
+        if step_override is not None:
+            step_override = int(step_override)
+        context = self.schedule_context(step_override)
+        start = int(payload.get("start", 0)) % 24
+        duration = int(payload.get("duration", coldstore.DEFAULT_DURATION))
+        duration = max(1, min(24, duration))
+        load = float(payload.get("load_kwh", coldstore.DEFAULT_LOAD_KWH))
+        with self.lock:
+            predictions = self._ensure_batch(context)
+        result = coldstore.evaluate_schedule(
+            predictions, context["station_ids"], start, duration, load,
+            with_trace=True)
+        return {
+            "model_version": context["bundle"].version,
+            "stations": context["stations"],
+            "pending_hours": coldstore.pending_hours(context["stations"]),
+            "pending_detail": coldstore.pending_detail(context["stations"]),
+            "trial": result,
+        }
+
+    def replay_history(self):
+        dataset = history.load_dataset()
+        from . import benchmark
+        result = benchmark.replay_all(dataset, self._bundle())
+        return result
+
+    def benchmark_batch(self, payload):
+        n_schedules = int(payload.get("n", 300))
+        n_workers = int(payload.get("workers", 4))
+        from . import benchmark
+        seconds = benchmark.batch_replay_timing(n_schedules, n_workers,
+                                                self._bundle(),
+                                                history.load_dataset())
+        return {"n_schedules": n_schedules, "workers": n_workers,
+                "seconds": seconds}
 
     def set_channel(self, cloud_enabled):
         with self.lock:
@@ -140,6 +243,14 @@ def make_handler(workbench):
                     self._send_json({"error": "unknown scenario"}, 400)
                     return
                 self._send_json(workbench.replay(scenario))
+            elif self.path == "/api/schedule/plan":
+                self._send_json(workbench.schedule_plan(payload))
+            elif self.path == "/api/schedule/trial":
+                self._send_json(workbench.schedule_trial(payload))
+            elif self.path == "/api/history/replay":
+                self._send_json(workbench.replay_history())
+            elif self.path == "/api/benchmark":
+                self._send_json(workbench.benchmark_batch(payload))
             else:
                 self._send_json({"error": "not found"}, 404)
 

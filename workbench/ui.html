@@ -46,6 +46,40 @@
   .flash { animation: flash 0.8s; }
   @keyframes flash { from { background: #fff8c5; } to { background: transparent; } }
   .retraining { color: #9a6700; font-size: 12px; }
+  .legend { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+  .timeline { display: grid; grid-template-columns: repeat(24, 1fr); gap: 2px;
+              margin-bottom: 10px; user-select: none; }
+  .hour { position: relative; height: 46px; border: 1px solid #d0d7de;
+          border-radius: 4px; background: #f6f8fa; font-size: 10px;
+          display: flex; align-items: flex-end; justify-content: center;
+          padding-bottom: 2px; cursor: pointer; color: var(--muted); }
+  .hour.drag-over { outline: 2px solid #0969da; outline-offset: -2px; }
+  .hour.recommended { border-color: #2da44e; box-shadow: inset 0 -4px 0 #2da44e; }
+  .hour.trial { background: #ddf4ff; border-color: #0969da; color: #0969da; }
+  .hour.pending-review::before { content: "待核"; position: absolute;
+       top: 2px; left: 2px; right: 2px; font-size: 9px; color: #b42318;
+       background: #ffebe9; border-radius: 3px; text-align: center;
+       letter-spacing: 1px; }
+  .hour .pbar { position: absolute; bottom: 0; left: 0; right: 0;
+                background: #dafbe1; opacity: 0.75; border-radius: 0 0 3px 3px; }
+  .hour .hlabel { position: relative; z-index: 1; }
+  .drop-zone { border: 1px dashed #afb8c1; border-radius: 8px; padding: 8px;
+               font-size: 12px; color: var(--muted); margin-bottom: 10px; }
+  .kpis { display: flex; gap: 20px; flex-wrap: wrap; margin: 8px 0 12px; }
+  .kpis > div { min-width: 130px; }
+  .kpi-val { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .kpi-val.bad { color: var(--bad); }
+  .kpi-val.ok { color: var(--ok); }
+  .warn-banner { background: #fff8c5; border: 1px solid #d4a72c;
+                 color: #7d4e00; padding: 8px 12px; border-radius: 6px;
+                 font-size: 13px; margin-bottom: 10px; }
+  .trial-table td, .trial-table th { padding: 4px 8px; font-size: 12px; }
+  .trial-row { cursor: pointer; }
+  .trial-row:hover { background: #f6f8fa; }
+  .reco { background: #dafbe1; }
+  .slider { display: flex; gap: 16px; align-items: center; flex-wrap: wrap;
+            margin-bottom: 10px; font-size: 13px; }
+  .slider input[type=range] { width: 160px; }
 </style>
 </head>
 <body>
@@ -76,6 +110,71 @@
       <div><div class="label">训练 R²</div>
         <div class="score" id="train-r2">-</div></div>
     </div>
+  </section>
+  <section class="card" style="grid-column: 1 / -1;">
+    <h2>冷库次日预冷排班试算</h2>
+    <div class="slider">
+      <label>制冷负荷
+        <input type="range" id="load-slider" min="120" max="280" step="10" value="180">
+        <span id="load-val">180</span> kWh
+      </label>
+      <label>预冷时长
+        <input type="range" id="dur-slider" min="3" max="10" step="1" value="6">
+        <span id="dur-val">6</span> 小时
+      </label>
+      <label>排班日
+        <select id="step-select">
+          <option value="0">今日(全部有效)</option>
+          <option value="4">第 4 步(云量缺报)</option>
+          <option value="5">第 5 步(缓存重发)</option>
+          <option value="6">第 6 步(待生效)</option>
+          <option value="7">第 7 步(已恢复)</option>
+        </select>
+      </label>
+      <button id="reco-btn">按费用推荐时段</button>
+      <span class="legend" id="model-ver"></span>
+    </div>
+    <div class="drop-zone" id="drag-hint">
+      把下面这块「预冷负荷块」拖到时间轴任一时段,或直接点击时段,即可看到该班表的预计购电与全库最高温度。
+      <div id="drag-block" draggable="true" style="display:inline-block;margin-top:6px;
+           padding:4px 12px;border-radius:6px;background:#0969da;color:#fff;cursor:grab;">
+        预冷负荷块 (拖动我)
+      </div>
+    </div>
+    <div id="pending-banner" class="warn-banner" hidden></div>
+    <div class="timeline" id="timeline"></div>
+    <div class="kpis">
+      <div><div class="label">预计购电量</div>
+        <div class="kpi-val" id="kpi-buy">—</div></div>
+      <div><div class="label">全库最高温度</div>
+        <div class="kpi-val" id="kpi-temp">—</div></div>
+      <div><div class="label">当前试算时段</div>
+        <div class="kpi-val" id="kpi-window">—</div></div>
+      <div><div class="label">库温约束</div>
+        <div class="kpi-val" id="kpi-feasible">—</div></div>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
+      <div>
+        <div class="label">候选时段一览(点击行即试算)</div>
+        <table class="trial-table"><thead>
+          <tr><th>时段</th><th>预计购电 kWh</th><th>最高库温 °C</th><th>状态</th></tr>
+        </thead><tbody id="trial-rows"></tbody></table>
+      </div>
+      <div>
+        <div class="label">逐小时预计购电 / 屋顶出力</div>
+        <table class="trial-table"><thead>
+          <tr><th>时</th><th>预冷</th><th>屋顶出力 kW</th><th>购电 kWh</th></tr>
+        </thead><tbody id="hourly-rows"></tbody></table>
+      </div>
+    </div>
+  </section>
+  <section class="card" style="grid-column: 1 / -1;">
+    <h2>历史回放校对与批量推演性能</h2>
+    <div class="row" style="margin-bottom:10px">
+      <button id="hist-btn">回放 20 天历史记录</button>
+      <button id="bench-btn">重放 300 张班表(4 核)</button>
+    </div>
+    <div id="hist-log">尚未回放。</div>
   </section>
   <section class="card" style="grid-column: 1 / -1;">
     <h2>阴天场景回放</h2>
@@ -138,6 +237,191 @@ document.querySelectorAll("button[data-sc]").forEach(btn =>
 
 refresh();
 setInterval(refresh, 1000);
+
+// ---- 冷库次日预冷排班试算 ----------------------------------------------
+const sched = { plan: null, trial: null, dragging: false };
+const pad2 = n => String(n).padStart(2, "0");
+const hourLabel = h => `${pad2(h)}:00`;
+const windowLabel = (s, d) => `${hourLabel(s)}–${hourLabel((s + d) % 24)}`;
+
+async function postJSON(path, payload) {
+  const r = await fetch(path, {method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(payload)});
+  return r.json();
+}
+
+function schedParams() {
+  return {
+    load_kwh: Number(document.getElementById("load-slider").value),
+    duration: Number(document.getElementById("dur-slider").value),
+    step: Number(document.getElementById("step-select").value),
+  };
+}
+
+function renderPending(plan) {
+  const banner = document.getElementById("pending-banner");
+  const flagged = plan.pending_hours || [];
+  if (!flagged.length) { banner.hidden = true; return; }
+  const detail = (plan.pending_detail || [])
+    .map(p => `${p.id}(${p.reason})`).join("、");
+  banner.hidden = false;
+  banner.textContent =
+    `⚠ 待核:${detail} 天气数据缺报,涉及时段 ${flagged.map(hourLabel).join("、")}` +
+    `。这些时段的屋顶出力已回退无云量模型,购电与库温以实际到报为准。`;
+}
+
+function renderTimeline(plan, trial, recommended) {
+  const el = document.getElementById("timeline");
+  const active = new Set();
+  if (trial) {
+    for (let i = 0; i < trial.duration; i++) active.add((trial.start + i) % 24);
+  }
+  const pending = new Set(plan.pending_hours || []);
+  const pv = {};
+  if (trial && trial.hourly) trial.hourly.forEach(h => pv[h.hour] = h.expected_pv_kw);
+  const maxPv = Math.max(1, ...Object.values(pv));
+  let html = "";
+  for (let h = 0; h < 24; h++) {
+    const cls = ["hour"];
+    if (pending.has(h)) cls.push("pending-review");
+    if (trial && active.has(h)) cls.push("trial");
+    if (recommended !== null && recommended !== undefined &&
+        h >= recommended && h < recommended + (plan.duration || 0)) cls.push("recommended");
+    const bar = pv[h] ? `<div class="pbar" style="height:${Math.round(100*pv[h]/maxPv)}%"></div>` : "";
+    html += `<div class="${cls.join(" ")}" data-hour="${h}" title="${hourLabel(h)}">` +
+            bar + `<span class="hlabel">${h}</span></div>`;
+  }
+  el.innerHTML = html;
+  el.querySelectorAll(".hour").forEach(cell => {
+    const h = Number(cell.dataset.hour);
+    cell.addEventListener("click", () => runTrial(h));
+    cell.addEventListener("dragover", e => { e.preventDefault(); cell.classList.add("drag-over"); });
+    cell.addEventListener("dragleave", () => cell.classList.remove("drag-over"));
+    cell.addEventListener("drop", e => {
+      e.preventDefault(); cell.classList.remove("drag-over");
+      const draggedStart = Number(e.dataTransfer.getData("text/plain"));
+      if (!Number.isNaN(draggedStart)) moveWindow(draggedStart, h);
+    });
+  });
+}
+
+function renderKpis(trial, plan) {
+  document.getElementById("kpi-buy").textContent =
+    trial ? trial.expected_purchase_kwh.toFixed(2) + " kWh" : "—";
+  const tempEl = document.getElementById("kpi-temp");
+  tempEl.textContent = trial ? trial.worst_max_temp_c.toFixed(2) + " °C" : "—";
+  tempEl.className = "kpi-val " + (trial ? (trial.feasible ? "ok" : "bad") : "");
+  document.getElementById("kpi-window").textContent =
+    trial ? windowLabel(trial.start, trial.duration) : "—";
+  const feas = document.getElementById("kpi-feasible");
+  if (trial) {
+    feas.textContent = trial.feasible ? "达标" : `超限(>${trial.t_limit}°C)`;
+    feas.className = "kpi-val " + (trial.feasible ? "ok" : "bad");
+  } else { feas.textContent = "—"; feas.className = "kpi-val"; }
+}
+
+function renderTrials(plan, recoStart) {
+  document.getElementById("trial-rows").innerHTML = (plan.trials || []).map(t => {
+    const reco = t.start === recoStart;
+    return `<tr class="trial-row ${reco ? "reco" : ""}" data-start="${t.start}">` +
+      `<td>${windowLabel(t.start, plan.duration)}${reco ? " ★推荐" : ""}</td>` +
+      `<td>${t.expected_purchase_kwh.toFixed(2)}</td>` +
+      `<td>${t.worst_max_temp_c.toFixed(2)}</td>` +
+      `<td>${t.feasible ? '<span class="badge b-ok">达标</span>' :
+        '<span class="badge b-withdrawn">超限</span>'}</td></tr>`;
+  }).join("");
+  document.querySelectorAll("#trial-rows .trial-row").forEach(tr =>
+    tr.addEventListener("click", () => runTrial(Number(tr.dataset.start))));
+}
+
+function renderHourly(trial) {
+  if (!trial || !trial.hourly) { document.getElementById("hourly-rows").innerHTML = ""; return; }
+  document.getElementById("hourly-rows").innerHTML = trial.hourly.map(h =>
+    `<tr><td>${hourLabel(h.hour)}</td><td>${h.active ? "●" : ""}</td>` +
+    `<td>${h.expected_pv_kw.toFixed(2)}</td>` +
+    `<td>${h.expected_purchase_kwh.toFixed(2)}</td></tr>`).join("");
+}
+
+async function loadPlan() {
+  const plan = await postJSON("/api/schedule/plan", schedParams());
+  sched.plan = plan;
+  document.getElementById("model-ver").textContent = `模型版本 ${plan.model_version}`;
+  renderPending(plan);
+  const recoStart = plan.recommended ? plan.recommended.start : null;
+  renderTrials(plan, recoStart);
+  renderTimeline(plan, sched.trial, recoStart);
+  if (!sched.trial && plan.recommended) {
+    sched.trial = plan.recommended;
+    renderKpis(sched.trial, plan);
+    renderHourly(sched.trial);
+  } else {
+    renderKpis(sched.trial, plan);
+    renderHourly(sched.trial);
+  }
+}
+
+async function runTrial(start) {
+  const params = Object.assign(schedParams(), {start});
+  const r = await postJSON("/api/schedule/trial", params);
+  sched.trial = r.trial;
+  renderPending(r);
+  renderKpis(sched.trial, sched.plan);
+  renderHourly(sched.trial);
+  const recoStart = sched.plan && sched.plan.recommended ? sched.plan.recommended.start : null;
+  renderTimeline(sched.plan || {pending_hours: r.pending_hours}, sched.trial, recoStart);
+}
+
+// 拖动:把当前试算窗口整体平移到落点小时。
+async function moveWindow(fromStart, toHour) {
+  if (!sched.trial) return;
+  await runTrial(toHour);
+}
+
+document.getElementById("load-slider").addEventListener("input", e => {
+  document.getElementById("load-val").textContent = e.target.value;
+});
+document.getElementById("dur-slider").addEventListener("input", e => {
+  document.getElementById("dur-val").textContent = e.target.value;
+});
+document.getElementById("load-slider").addEventListener("change", () => { sched.trial = null; loadPlan(); });
+document.getElementById("dur-slider").addEventListener("change", () => { sched.trial = null; loadPlan(); });
+document.getElementById("step-select").addEventListener("change", () => { sched.trial = null; loadPlan(); });
+document.getElementById("reco-btn").addEventListener("click", () => { sched.trial = null; loadPlan(); });
+
+// 拖动预冷负荷块:记录当前试算窗口起点,落到某小时即以该小时为新起点。
+document.getElementById("drag-block").addEventListener("dragstart", e => {
+  const origin = sched.trial ? sched.trial.start : 0;
+  e.dataTransfer.setData("text/plain", String(origin));
+  e.dataTransfer.effectAllowed = "move";
+});
+
+document.getElementById("hist-btn").addEventListener("click", async () => {
+  const log = document.getElementById("hist-log");
+  log.textContent = "回放中…";
+  const r = await postJSON("/api/history/replay", {});
+  log.textContent = formatHistory(r);
+});
+document.getElementById("bench-btn").addEventListener("click", async () => {
+  const log = document.getElementById("hist-log");
+  log.textContent = "重放 300 张班表…";
+  const r = await postJSON("/api/benchmark", {n: 300, workers: 4});
+  log.textContent = `批量推演:${r.n_schedules} 张班表 / ${r.workers} 核，耗时 ${r.seconds.toFixed(3)} 秒。`;
+});
+
+function formatHistory(r) {
+  const s = r.summary;
+  const head =
+    `20 天回放校对:\n` +
+    `  批量 vs 逐站 购电最大偏差 ${s.max_batch_vs_individual_purchase_kwh.toFixed(4)} kWh\n` +
+    `  批量 vs 电表 购电最大偏差 ${s.max_batch_vs_meter_purchase_kwh.toFixed(4)} kWh\n` +
+    `  批量 vs 逐站 最高库温最大偏差 ${s.max_temp_vs_individual_c.toFixed(4)} °C\n` +
+    `  批量 vs 温度计 最高库温最大偏差 ${s.max_temp_vs_meter_c.toFixed(4)} °C\n` +
+    `  缺报电站挪分区 vs 原分区 最大偏差 ${s.max_moved_partition_vs_batch_kwh.toFixed(4)} kWh\n`;
+  return head;
+}
+
+loadPlan();
 </script>
 </body>
 </html>
